@@ -5,7 +5,6 @@
 use std::f64::consts::{PI, TAU};
 
 use solidcore_record::Vec3;
-use solidcraft_geom::prelude::*;
 
 use crate::system::{System, testing};
 use crate::*;
@@ -420,6 +419,34 @@ fn joint_values_read_the_relative_motion() {
 }
 
 #[test]
+fn scalar_joint_reports_count_turns_between_coarse_output_samples() {
+    for (kind, angle) in [(JointKind::Revolute, 0), (JointKind::Cylindrical, 0), (JointKind::Planar, 2)] {
+        for rate in [-5.0 * TAU, 5.0 * TAU] {
+            let mut body = Body::at_rest(1.0, Vec3::new(1.0, 1.0, 1.0), Vec3::ZERO);
+            body.orientation = Quat::from_axis_angle(Vec3::Z, 0.4);
+            body.angular_velocity = Vec3::Z * rate;
+            let model = Model {
+                bodies: vec![body],
+                joints: vec![Joint { kind, a: Marker::ground(Vec3::ZERO, Vec3::Z, Vec3::X), b: Marker::new(Some(0), Vec3::ZERO, Vec3::Z, Vec3::X) }],
+                gravity: Vec3::ZERO,
+                ..Model::default()
+            };
+            // Each output interval spans two turns; only accepted-step tracking can count them.
+            let trajectory = ok(simulate(&model, &Settings::rk4(1.2, 0.001, 0.4)));
+            assert_eq!(trajectory.samples.len(), 4);
+            for sample in &trajectory.samples {
+                let expected = 0.4 + rate * sample.time;
+                let joint = &sample.joints[0];
+                assert!((joint.values[angle] - expected).abs() < 1e-6, "{kind:?} at {}: {:?} vs {expected}", sample.time, joint.values);
+                assert!((joint.rates[angle] - rate).abs() < 1e-9, "{kind:?}: {:?}", joint.rates);
+                let x = sample.bodies[0].orientation.rotate(Vec3::X);
+                assert!(x.dist(Vec3::new(expected.cos(), expected.sin(), 0.0)) < 1e-6, "{kind:?}: {x:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn inconsistent_start_is_projected_onto_the_joints() {
     // The pendulum's body starts 2 mm off its hinge and moving across it.
     let mut model = pendulum(100.0, 0.3, 0.0, 40.0);
@@ -797,4 +824,18 @@ fn hostile_springs_motors_drives_and_links_are_errors() {
     locked.drives.push(Drive { at: Coord::new(0, 0), motion: Profile::Harmonic { offset: 0.0, amplitude: 1e6, frequency: 1e3, phase: 0.0 } });
     let _ = simulate(&locked, &Settings::rk4(0.1, 1e-3, 1e-2));
     let _ = simulate(&locked, &Settings::adaptive(0.1, 1e-2, 1e-9, 1e-9));
+}
+
+#[test]
+fn local_points_and_reaction_sizes() {
+    let mut b = Body::at_rest(1.0, Vec3::new(1.0, 1.0, 1.0), Vec3::new(10.0, 0.0, 0.0));
+    let p = b.local_point(Vec3::new(13.0, 4.0, 0.0));
+    assert!((p.x - 3.0).abs() < 1e-12 && (p.y - 4.0).abs() < 1e-12 && p.z.abs() < 1e-12);
+    // Turned a quarter about +Z, the body's x axis is the world's y.
+    let quarter = Mat3::from_cols(Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    b.orientation = ok(Quat::from_mat3(&quarter).ok_or(DynamicsError::InvalidModel("rotation".into())));
+    let p = b.local_point(Vec3::new(10.0, 5.0, 2.0));
+    assert!((p.x - 5.0).abs() < 1e-12 && p.y.abs() < 1e-12 && (p.z - 2.0).abs() < 1e-12, "{p:?}");
+    let j = JointResult { values: vec![], rates: vec![], force: Vec3::new(3.0, 4.0, 0.0), torque: Vec3::new(0.0, 0.0, -2.0) };
+    assert!((j.force_size() - 5.0).abs() < 1e-12 && (j.torque_size() - 2.0).abs() < 1e-12);
 }

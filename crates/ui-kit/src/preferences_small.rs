@@ -123,7 +123,7 @@ pub fn settings_state_badge(ui: &mut Ui, label: &str, tone: SettingsBadgeTone) -
     if clipped {
         super::text::paint_text(ui, rect.shrink2(vec2(t.space_8.min(width / 2.0), 0.0)), label, crate::type_face::semibold(t.font_small), ink, false);
     } else {
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+        ui.painter().galley(crate::text::centred_in(ui.painter(), &galley, rect.center()), galley, ink);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
     if clipped { response.backing_on_hover_text(label) } else { response }
@@ -253,6 +253,10 @@ pub fn settings_block_body<R>(ui: &mut Ui, label: &str, hint: Option<&str>, labe
         let control_width = (width - label_width - t.space_14).max(0.0);
         ui.scope_builder(
             egui::UiBuilder::new()
+                // Two blocks with the same internal layout would otherwise share their controls'
+                // ids, so a later block's segmented control could stop an earlier one from taking
+                // clicks (#14121).
+                .id_salt(("settings_block", label))
                 .max_rect(Rect::from_min_size(ui.next_widget_position(), vec2(control_width, 0.0)))
                 .layout(Layout::top_down(Align::Min))
                 .ui_stack_info(egui::UiStackInfo::default().with_tag_value(super::layout::LABEL, label.to_string())),

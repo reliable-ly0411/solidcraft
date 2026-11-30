@@ -40,6 +40,8 @@ concurrency:
 
 jobs:
   build:
+    # The destination is the canonical SolidCore repository, not this fork.
+    if: github.repository == 'tangency-labs/solidcraft'
     name: Build and publish SolidCore's site
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 30
