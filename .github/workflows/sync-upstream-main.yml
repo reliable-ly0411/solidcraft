@@ -1,0 +1,72 @@
+name: Sync upstream mirror
+
+on:
+  schedule:
+    - cron: '37 */6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: solidcraft-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  fast-forward:
+    if: github.repository == 'reliable-ly0411/solidcraft' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Fast-forward upstream-main to tangency-labs/solidcraft main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          repo='repos/reliable-ly0411/solidcraft'
+          mirror_ref='refs/heads/upstream-main'
+          source_ref='refs/heads/main'
+
+          # Read the public source without checking out or running its code.
+          source=$(git ls-remote --exit-code --refs https://github.com/tangency-labs/solidcraft.git "$source_ref")
+          target=${source%$'\t'"$source_ref"}
+          if [[ ! "$target" =~ ^[0-9a-f]{40}$ || "$source" != "$target"$'\t'"$source_ref" ]]; then
+            echo '::error::Could not identify the exact upstream main commit.'
+            exit 1
+          fi
+
+          read_mirror() {
+            gh api "$repo/git/ref/heads/upstream-main" \
+              --jq 'select(.ref == "refs/heads/upstream-main" and .object.type == "commit") | .object.sha'
+          }
+          current=$(read_mirror)
+          if [[ ! "$current" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Could not identify the mirror branch commit.'
+            exit 1
+          fi
+          if [[ "$current" == "$target" ]]; then
+            printf 'Already at upstream main: %s\n' "$target"
+            exit 0
+          fi
+
+          comparison=$(gh api "$repo/compare/$current...$target?per_page=1" \
+            --jq '[.status, (.behind_by | tostring)] | @tsv')
+          if [[ "$comparison" != $'ahead\t0' ]]; then
+            echo '::error::The mirror is not an ancestor of upstream main. Ref unchanged.'
+            exit 1
+          fi
+
+          # The API also enforces fast-forward at write time if the ref moved.
+          # Using the built-in token prevents the mirror write from starting push workflows.
+          updated=$(gh api --method PATCH "$repo/git/refs/heads/upstream-main" \
+            -f "sha=$target" -F force=false \
+            --jq 'select(.ref == "refs/heads/upstream-main" and .object.type == "commit") | .object.sha')
+          if [[ "$updated" != "$target" || "$(read_mirror)" != "$target" ]]; then
+            echo '::error::The requested mirror commit was not confirmed.'
+            exit 1
+          fi
+          printf 'Fast-forwarded %s from %s to %s\n' "$mirror_ref" "$current" "$target"
