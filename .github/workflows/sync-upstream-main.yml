@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       initial_source_sha:
-        description: "First import only: enter the reviewed full upstream main SHA"
+        description: "First import only: enter a reviewed full commit SHA from upstream main"
         type: string
         default: ''
 
@@ -44,9 +44,13 @@ jobs:
           git fetch --no-recurse-submodules --no-tags https://github.com/tangency-labs/solidcraft.git refs/heads/main
           base=$(git rev-parse HEAD)
           source=$(git rev-parse FETCH_HEAD)
-          if [[ -z "$baseline" && "$INITIAL_SOURCE_SHA" != "$source" ]]; then
-            printf 'First import requires the reviewed current upstream SHA: %s\n' "$source" >&2
-            exit 1
+          if [[ -z "$baseline" ]]; then
+            if [[ ! "$INITIAL_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+                ! git merge-base --is-ancestor "$INITIAL_SOURCE_SHA" "$source"; then
+              echo 'First import needs a verified full SHA in upstream main history.' >&2
+              exit 1
+            fi
+            source=$INITIAL_SOURCE_SHA
           fi
           next=$(bash scripts/sync-upstream-source.sh "$source")
           if [ "$next" != "$base" ]; then
