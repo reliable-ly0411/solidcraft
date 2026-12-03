@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '37 */6 * * *'
   workflow_dispatch:
+    inputs:
+      initial_source_sha:
+        description: "First import only: enter the reviewed full upstream main SHA"
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -25,13 +30,25 @@ jobs:
           fetch-depth: 0
       - name: Advance only the source on main
         shell: bash
+        env:
+          INITIAL_SOURCE_SHA: ${{ inputs.initial_source_sha }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          baseline=$(git log --first-parent --format='%(trailers:key=Upstream-Source-SHA,valueonly)' HEAD | awk 'NF && !seen++')
+          if [[ -z "$baseline" && "$GITHUB_EVENT_NAME" == schedule ]]; then
+            echo 'First source import needs manual dispatch with the reviewed upstream SHA.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           git fetch --no-recurse-submodules --no-tags https://github.com/tangency-labs/solidcraft.git refs/heads/main
           base=$(git rev-parse HEAD)
-          next=$(bash scripts/sync-upstream-source.sh FETCH_HEAD)
+          source=$(git rev-parse FETCH_HEAD)
+          if [[ -z "$baseline" && "$INITIAL_SOURCE_SHA" != "$source" ]]; then
+            printf 'First import requires the reviewed current upstream SHA: %s\n' "$source" >&2
+            exit 1
+          fi
+          next=$(bash scripts/sync-upstream-source.sh "$source")
           if [ "$next" != "$base" ]; then
             test "$(git rev-parse "$next^")" = "$base"
             git push origin "$next:refs/heads/main"
