@@ -127,7 +127,7 @@ const OP: &str = "blend::fillet_executive::session";
 /// The tangency within which the band check takes two blended edges for one tangent chain
 /// (`chains_among`), radians: 10 degrees, as a chamfer's chain (`two_offsets`) and an
 /// edge's continuation (`edge_refusals`) take it.
-const BAND_CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
+pub const BAND_CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -459,6 +459,18 @@ struct SessionObjects<'target> {
     /// How a blend corner's Turn is made ([`FilletSession::set_turns`]; the fork's
     /// `m_bSweptTurns`, WR-697, is [`TurnChoice::Swept`]).
     turns: crate::blend::blend_corner::TurnChoice,
+    /// Not upstream: per-edge (and optionally per-vertex) turn overrides
+    /// `(edge, vertex, turn, order)` ([`FilletSession::set_edge_turns`]). When non-empty, each
+    /// `BlendCornerEvent::Turn` corner picks the [`TurnChoice`] of whichever matching blended
+    /// edge at the vertex has the highest `order` (so earlier rounds re-blended with a later
+    /// round keep their own turn choice at corners they already formed, even if cleanup merged
+    /// collinear picks with different turns into one edge).
+    edge_turns: Vec<(
+        EdgeId,
+        Option<VertexId>,
+        crate::blend::blend_corner::TurnChoice,
+        u32,
+    )>,
     /// Not upstream (#10876): note the blend corner's Roll-over corners the corners step
     /// refuses ([`FilletSession::set_roll_over_classify`]).
     roll_over_classify: bool,
@@ -506,6 +518,8 @@ struct SessionObjects<'target> {
     /// run-on past a free end of the other's edge, which the band check passed
     /// ([`FilletSession::run_ons_along_rails`]): their target edges, two by two.
     run_ons_along_rails: Vec<EdgeId>,
+    /// (not upstream, #19967) [`FilletSession::bands_meeting_at_free_ends`].
+    bands_meeting_at_free_ends: Vec<EdgeId>,
 }
 
 impl SessionObjects<'_> {
@@ -1102,6 +1116,25 @@ fn note_setback_refusal(
         crate::blend::fillet_geom::p1::FilStatus::Failure,
         refusal.error,
         Some(&refusal.comment),
+    );
+}
+
+/// Notes at its vertex why the Mitre turn that ends on its end face is refused at `step`
+/// ([`crate::blend::blend_corner::end_face_mitre`]): a corner not supported, in the step's
+/// words, so the executive keeps that reason over its own note of the stage that failed.
+fn note_end_face_mitre_refusal(
+    executive: &mut FilletExecutive<FilletObject>,
+    target: &Brep,
+    vertex: Option<VertexId>,
+    step: crate::error::blend::CornerStep,
+) {
+    let location = vertex.and_then(|v| crate::topology::vertex::point(target, v).ok());
+    executive.error.note_vertex_error(
+        vertex.map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
+        location,
+        crate::blend::fillet_geom::p1::FilStatus::Failure,
+        crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
+        Some(step.what()),
     );
 }
 
@@ -2129,6 +2162,7 @@ impl<'target> FilletSession<'target> {
                 self_intersection_handler: None,
                 curve_blend_self_intersection_handler: None,
                 turns: crate::blend::blend_corner::TurnChoice::Mitre,
+                edge_turns: Vec::new(),
                 roll_over_classify: false,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
@@ -2143,6 +2177,7 @@ impl<'target> FilletSession<'target> {
                 knife_chamfers: Vec::new(),
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
+                bands_meeting_at_free_ends: Vec::new(),
             },
             _gn_scope: gn_scope,
         })
@@ -2708,6 +2743,7 @@ impl<'target> FilletSession<'target> {
             solvers,
             corners,
             turns,
+            edge_turns,
             set_back_vertices,
             chamfer_corner,
             set_back_fills,
@@ -2718,6 +2754,7 @@ impl<'target> FilletSession<'target> {
             ..
         } = &mut self.objects;
         let turns = *turns;
+        let edge_turns = edge_turns.as_slice();
         let roll_over_classify = *roll_over_classify;
         let roll_over_ends = &*roll_over_ends;
         let chamfer_corner = *chamfer_corner;
@@ -3128,9 +3165,13 @@ impl<'target> FilletSession<'target> {
                 // The fork's (WR-697, e647dac): with GetSweptTurns() a blend corner's
                 // Turn is Swept, or refused with its reason (SmBlendCorner::Classify); with
                 // Auto (not upstream) it is Swept where that classification builds it and
-                // stays Mitred where it does not
+                // stays Mitred where it does not. With per-edge turn overrides
+                // (`set_edge_turns`), each Turn corner takes the choice of whichever blended
+                // edge at the vertex carries the highest order.
+                let corner_turn =
+                    resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
-                    turns != crate::blend::blend_corner::TurnChoice::Mitre
+                    corner_turn != crate::blend::blend_corner::TurnChoice::Mitre
                         && blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
                 }) {
                     let lookup = SweptSessionSolvers {
@@ -3149,34 +3190,21 @@ impl<'target> FilletSession<'target> {
                     match refusal {
                         None => blend.turn = crate::blend::blend_corner::BlendTurn::Swept,
                         // Auto: the Turn the Swept construction does not build is Mitred
-                        Some(_) if turns == crate::blend::blend_corner::TurnChoice::Auto => {}
+                        Some(_) if corner_turn == crate::blend::blend_corner::TurnChoice::Auto => {}
                         Some(refusal) => {
-                        let location = crate::topology::vertex::point(target, vertex).ok();
-                        return Ok(CornerCreation::Refused {
-                            location,
-                            error: refusal.error,
-                            comment: refusal.comment,
-                            fit_edge: refusal.fit_edge.map(|e| {
-                                FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))
-                            }),
-                            fit: None,
-                            refusal: refusal.refusal,
-                        });
+                            let location = crate::topology::vertex::point(target, vertex).ok();
+                            return Ok(CornerCreation::Refused {
+                                location,
+                                error: refusal.error,
+                                comment: refusal.comment,
+                                fit_edge: refusal.fit_edge.map(|e| {
+                                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))
+                                }),
+                                fit: None,
+                                refusal: refusal.refusal,
+                            });
+                        }
                     }
-                    }
-                }
-                if corner.is_adjacent_four_edge_step_corner() {
-                    let location = crate::topology::vertex::point(target, vertex).ok();
-                    return Ok(CornerCreation::Refused {
-                        location,
-                        error: crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
-                        comment:
-                            crate::blend::fillet_corner::p3::ADJACENT_FOUR_EDGES_STEP_CORNER
-                                .to_owned(),
-                        fit_edge: None,
-                        fit: None,
-                        refusal: None,
-                    });
                 }
                 let id = FilletCornerId(
                     u32::try_from(corners.len()).map_err(|_| invalid("too many corners"))?,
@@ -3584,6 +3612,25 @@ impl<'target> FilletSession<'target> {
         self.objects.turns = turns;
     }
 
+    /// Not upstream: per-edge (and optionally per-vertex) turn overrides
+    /// `(edge, vertex, turn, order)` read when corners are created. An entry with `vertex == None`
+    /// applies to both ends of `edge`; `Some(v)` applies only when resolving a `Turn` corner at
+    /// `v`. At a two-round `Turn` corner, the corner takes the [`TurnChoice`] of whichever
+    /// matching blended edge meeting at its vertex carries the highest `order` (ties broken
+    /// deterministically), falling back to [`Self::set_turns`] when none of the corner's edges
+    /// is listed. Set before [`Self::create_corners`] / [`Self::do_fillet`].
+    pub fn set_edge_turns(
+        &mut self,
+        edge_turns: Vec<(
+            EdgeId,
+            Option<VertexId>,
+            crate::blend::blend_corner::TurnChoice,
+            u32,
+        )>,
+    ) {
+        self.objects.edge_turns = edge_turns;
+    }
+
     /// Not upstream (#10876): note the blend corner's Roll-over corners
     /// ([`crate::blend::blend_corner::rollover::classify_roll_over`]) that the corners step
     /// refuses as a convex and a concave round meeting at four edges; read them with
@@ -3618,6 +3665,14 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn bands_crossing_past_ends(&self) -> &[EdgeId] {
         &self.objects.bands_crossing_past_ends
+    }
+
+    /// Not upstream (#19967): where the band check refused the blends only for bands that
+    /// overlap near free ends of both their edges, and not near their other ends, or cross past
+    /// them: each such pair's target edges, two by two; empty otherwise.
+    #[must_use]
+    pub fn bands_meeting_at_free_ends(&self) -> &[EdgeId] {
+        &self.objects.bands_meeting_at_free_ends
     }
 
     /// Not upstream (#24996): the pairs of blends, two by two, one of whose rails lies on the
@@ -4054,12 +4109,34 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        // Not the fork's: the Mitre turn that ends on its end face places Q, where its
+        // crease meets that face, once both rounds are traced; its mitre and end ribs are
+        // then built between placed ends by their own kinds. A corner whose crease does not
+        // end there is refused with the reason
+        if corner.end_face_mitre.is_some() {
+            if let Some(step) = crate::blend::blend_corner::end_face_mitre::place_crease_end(
+                k,
+                target,
+                pseudo,
+                corner,
+                extended_surfaces,
+            )? {
+                note_end_face_mitre_refusal(executive, target, corner.filleted_vertex(), step);
+                return Err(crate::blend::blend_corner::end_face_mitre::refused(
+                    crate::blend::blend_corner::end_face_mitre::OP_PLACE,
+                    step,
+                ));
+            }
+        }
         // The fork's (WR-697, 32fd80a): a blend corner's Mitre turn makes its mitre
         // exact where the rounds' class allows (SmBlendCorner::CalcCornerEdgeGeom), before
         // the edges' own kinds compute the rest
-        if corner
-            .blend
-            .is_some_and(|blend| blend.is_mitre_turn(corner.all_eus.as_deref()))
+        // (the Mitre turn that ends on its end face is one too, at four edges: its mitre runs
+        // to Q, placed above, and takes the same exact conic where its rounds allow)
+        if corner.end_face_mitre.is_some()
+            || corner
+                .blend
+                .is_some_and(|blend| blend.is_mitre_turn(corner.all_eus.as_deref()))
         {
             struct Live<'s>(&'s mut [Option<SolverObject>]);
             impl crate::blend::blend_corner::MitreSolvers for Live<'_> {
@@ -6937,7 +7014,7 @@ impl RailTrimAccess<FilletObject> for SessionObjects<'_> {
         &mut self,
         k: &mut Kernel,
         solver: FilletObject,
-        _executive: &mut FilletExecutive<FilletObject>,
+        executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
@@ -6948,14 +7025,34 @@ impl RailTrimAccess<FilletObject> for SessionObjects<'_> {
             solvers,
             ..
         } = self;
-        let solver = solvers
+        let object = solvers
             .get(id.0 as usize)
             .and_then(Option::as_ref)
-            .ok_or_else(|| invalid("solver is not live in this session"))?
-            .base();
-        solver.trim_rails_with(|geometry, actual_solver| {
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        let trimmed = object.base().trim_rails_with(|geometry, actual_solver| {
             pseudo.trim_rail_curves_with_solver(k, geometry, id, actual_solver, target)
-        })
+        });
+        // (not upstream, solidcraft#25137) the corners cut the rail back past each other:
+        // the largest radius that keeps some of it, where it follows from the corners
+        if let Err(e) = &trimmed {
+            if let Some(&crate::error::blend::BlendFailure::RailEndsCross { overlap }) =
+                e.blend_failure()
+            {
+                if let Some((fit, edge)) =
+                    fit_size::rail_ends_cross_fit(k, target, object, overlap)?
+                {
+                    executive.note_fit_radius(
+                        fit,
+                        Some(FilletObject::Topology(
+                            FilletBody::Target,
+                            EntityRef::Edge(edge),
+                        )),
+                        crate::blend::fillet_executive::FitKind::Radius,
+                    );
+                }
+            }
+        }
+        trimmed
     }
     fn rails_rolled_on_their_faces(
         &mut self,
@@ -7333,6 +7430,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             active_reach: Option<(f64, [f64; 2])>,
         }
         self.bands_crossing_past_ends.clear();
+        self.bands_meeting_at_free_ends.clear();
         self.run_ons_along_rails.clear();
         let (rails, edges, rolled_off, tol) = band_rails(self, k, solvers)?;
         let apart = 10.0 * tol;
@@ -7340,6 +7438,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         // band's own edge (below), two by two; refused only once every other test passed,
         // and noted for the caller, which can build such a pair one blend after the other
         let mut crossing: Vec<EdgeId> = Vec::new();
+        let mut near_ends: Vec<EdgeId> = Vec::new();
         // (#24996) the pairs whose rails lie on each other's run-ons, noted for the caller
         let mut run_ons: Vec<EdgeId> = Vec::new();
         // Not the fork's (#18823): a band lies beside its edge and, past the edge's ends, beside
@@ -7796,6 +7895,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             else {
                                 continue;
                             };
+                            let foot_p = e;
+                            let run_free_ends = [
+                                end0.then_some((*start_j, *stop_j)),
+                                end1.then_some((*stop_j, *start_j)),
+                            ];
                             // A constrained closest point can return an endpoint one
                             // parameter ulp inside the interval. Use the existing solver
                             // tolerance in geometric space, independent of the edge curve's
@@ -8062,23 +8166,73 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             // the solvers' tolerance refuses. Bands overlapping by less than
                             // `apart` (ten tolerances) are not bands that only touch: the
                             // trim of their faces leaks there, so only an overlap within the
-                            // tolerance passes.
+                            // tolerance passes. A sample within `apart` of band `b`'s run is
+                            // rail `a` running along it: band `a` then covers band `b` across its
+                            // whole width (#20532).
+                            let at_edge_b = (p - foot_p).length() <= apart;
                             if from_rail > tol
-                                && from_rail < width - apart
+                                && (at_edge_b || from_rail < width - apart)
                                 && (p - e).length() < width
                                 && !sample_off_face(k, self.target, *face_a, p)?
                             {
-                                return Ok(false);
+                                let is_corner = |q: crate::math::Point3| {
+                                    corner_ends
+                                        .iter()
+                                        .flatten()
+                                        .any(|(c, _)| (q - *c).length() <= tol)
+                                };
+                                let reach = width + apart;
+                                let near_b =
+                                    run_free_ends.into_iter().flatten().any(|(q, other)| {
+                                        !is_corner(q)
+                                            && (foot_p - q).length() <= reach
+                                            && (foot_p - other).length() > reach
+                                    });
+                                let near_a = near_b
+                                    && matches!(
+                                        near_free_end(
+                                            k,
+                                            edge_curves.get(a),
+                                            corner_ends.get(a).map_or(&[][..], Vec::as_slice),
+                                            p,
+                                            tol,
+                                            apart,
+                                        ),
+                                        Ok(true)
+                                    );
+                                if !near_a {
+                                    return Ok(false);
+                                }
+                                let pair = [edge_a, edge_b];
+                                if !near_ends
+                                    .chunks(2)
+                                    .any(|c| c == pair || c == [edge_b, edge_a])
+                                {
+                                    near_ends.extend(pair);
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        if !near_ends.is_empty() {
+            for pair in crossing.chunks(2) {
+                if !near_ends
+                    .chunks(2)
+                    .any(|c| c == pair || c.iter().rev().eq(pair.iter()))
+                {
+                    near_ends.extend_from_slice(pair);
+                }
+            }
+            self.bands_meeting_at_free_ends = near_ends;
+            return Ok(false);
+        }
         self.run_ons_along_rails = run_ons;
         if crossing.is_empty() {
             return Ok(true);
         }
+        self.bands_meeting_at_free_ends = crossing.clone();
         self.bands_crossing_past_ends = crossing;
         Ok(false)
     }
@@ -8205,6 +8359,43 @@ fn past_free_end(
         || [*q0, *q1].iter().any(|&q| (foot - q).length() <= tol);
     let at_corner = corners.iter().any(|(q, _)| (foot - *q).length() <= tol);
     Ok(at_end && !at_corner)
+}
+
+/// Whether `p`'s foot on an edge (as for [`past_free_end`]) lies within `|p - foot|` (plus
+/// `apart`) of an end that no other blended edge meets, and farther than that from the other end
+/// (#19967).
+///
+/// # Errors
+/// Those of the drop onto the edge and its evaluation.
+fn near_free_end(
+    k: &Kernel,
+    edge: Option<&(
+        crate::curve::curve::Curve,
+        crate::geom::extent1d::Extent1d,
+        [crate::math::Point3; 2],
+    )>,
+    corners: &[(crate::math::Point3, Vec<usize>)],
+    p: crate::math::Point3,
+    tol: f64,
+    apart: f64,
+) -> Result<bool> {
+    let Some((curve, ivl, [q0, q1])) = edge else {
+        return Ok(false);
+    };
+    if (*q0 - *q1).length() <= tol {
+        return Ok(false);
+    }
+    let dropped = drop_onto_edge(k, curve, ivl, p)?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let foot = curve.evaluate_point(k, dropped.parameter)?;
+    let reach = (p - foot).length() + apart;
+    Ok([(*q0, *q1), (*q1, *q0)].into_iter().any(|(q, other)| {
+        (foot - q).length() <= reach
+            && (foot - other).length() > reach
+            && !corners.iter().any(|(c, _)| (q - *c).length() <= tol)
+    }))
 }
 
 /// The blends that meet a band's edge at a corner, as [`inside_corner_wedge`] reads them.
@@ -9255,7 +9446,63 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
                 _ => return Err(invalid("edge is not in the target")),
             }
         }
-        Ok(runs_on_across_seams(k, self.target, &ids, ang_tol_deg)?
+        let run_ons = runs_on_across_seams(k, self.target, &ids, ang_tol_deg)?;
+        if !self.edge_turns.is_empty() {
+            let mut added = Vec::new();
+            let mut last_for_source: Option<(
+                usize,
+                EdgeId,
+                crate::blend::blend_corner::TurnChoice,
+                u32,
+            )> = None;
+            for run_on in &run_ons {
+                if self.edge_turns.iter().any(|&(e, _, _, _)| e == run_on.edge) {
+                    continue;
+                }
+                let Some(&src_edge) = ids.get(run_on.source) else {
+                    continue;
+                };
+                let run_ends =
+                    crate::topology::edge::start_end_vertices(self.target, run_on.edge).ok();
+                let mut inherited = None;
+                for &(_, at_v, choice, order) in self
+                    .edge_turns
+                    .iter()
+                    .filter(|&&(e, _, _, _)| e == src_edge)
+                {
+                    let matches =
+                        at_v.is_none() || run_ends.is_some_and(|(s, z)| s == at_v || z == at_v);
+                    if matches {
+                        inherited = Some((choice, order));
+                        break;
+                    }
+                    if inherited.is_none() {
+                        inherited = Some((choice, order));
+                    }
+                }
+                if let Some((prev_src, prev_edge, prev_choice, prev_order)) = last_for_source {
+                    if prev_src == run_on.source {
+                        let prev_ends =
+                            crate::topology::edge::start_end_vertices(self.target, prev_edge).ok();
+                        let touches_prev = matches!(
+                            (run_ends, prev_ends),
+                            (Some((rs, rz)), Some((ps, pz)))
+                                if (rs.is_some() && (rs == ps || rs == pz))
+                                    || (rz.is_some() && (rz == ps || rz == pz))
+                        );
+                        if touches_prev {
+                            inherited = Some((prev_choice, prev_order));
+                        }
+                    }
+                }
+                if let Some((choice, order)) = inherited {
+                    added.push((run_on.edge, None, choice, order));
+                    last_for_source = Some((run_on.source, run_on.edge, choice, order));
+                }
+            }
+            self.edge_turns.extend(added);
+        }
+        Ok(run_ons
             .into_iter()
             .map(|run_on| RunOn {
                 source: run_on.source,
@@ -9745,12 +9992,7 @@ impl SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
-        let vertex = corner.vertex;
-        let location = match vertex {
-            Some(v) => crate::topology::vertex::point(target, v).ok(),
-            None => None,
-        };
-        let made = corner.make_nx2_corner_topology(
+        let built = corner.make_nx2_corner_topology(
             crate::blend::fillet_corner::topology::Nx2TopologyEnv {
                 k,
                 target,
@@ -9759,28 +10001,16 @@ impl SessionObjects<'_> {
                 solvers,
             },
         );
-        // Not the fork's (#17600): two blends side by side round a vertex of four edges have
-        // no corner (only opposite ones are mitred); refused at the vertex with that reason
-        // (`CornerUnsupported`), which the executive keeps, rather than as a bare topology
-        // failure
-        if let Err(e) = &made {
-            if matches!(
-                e.blend_failure(),
-                Some(crate::error::blend::BlendFailure::CornerShapeNotBuilt(
-                    crate::error::blend::CornerShape::AdjacentBlendedEdges
-                ))
-            ) {
-                executive.error.note_vertex_error(
-                    vertex
-                        .map(|v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v))),
-                    location,
-                    crate::blend::fillet_geom::p1::FilStatus::Failure,
-                    crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
-                    Some(NX2_BLENDS_SIDE_BY_SIDE),
-                );
-            }
+        // Not the fork's: two rounds next to each other round a vertex of four edges that
+        // are not mitred onto their end face are refused with the reason, in words
+        if let Some(step) = built
+            .as_ref()
+            .err()
+            .and_then(crate::blend::blend_corner::end_face_mitre::refusal_of)
+        {
+            note_end_face_mitre_refusal(executive, target, corner.filleted_vertex(), step);
         }
-        made
+        built
     }
     /// The support change's topology (#19089) with the solvers of its three rounds, as its
     /// classification found them.
@@ -10460,9 +10690,6 @@ impl SessionObjects<'_> {
     }
 }
 
-/// The Nx2 corner of four edges refused where its two blends are side by side (#17600).
-const NX2_BLENDS_SIDE_BY_SIDE: &str = "Fillet Error: two rounds side by side round a vertex of four edges would meet in a step there, a corner that is not built yet; round only one of the two edges";
-
 /// The Nx1 corner refused at a cusp (solidcraft#13156).
 const NX1_CUSP_SIDE_EDGE: &str = "Fillet Error: the blend's band runs off its face, which comes to a point at the vertex (a side edge leaves it along the blended edge)";
 
@@ -10780,6 +11007,52 @@ fn unclassified_corner<O>(
         location,
         cause: Some(cause),
     })
+}
+
+/// Resolves the [`crate::blend::blend_corner::TurnChoice`] for a single `BlendCornerEvent::Turn`
+/// corner at `vertex` from optional per-edge (and optionally per-vertex) overrides
+/// `(edge, at_vertex, choice, order)`, taking the choice with the highest `order` (ties broken
+/// deterministically by `Mitre < Auto < Swept`) and falling back to the session default
+/// `default_turns` when no edge at the corner is overridden.
+fn resolve_turn_choice(
+    target: &Brep,
+    vertex: VertexId,
+    edgeuses: &[EdgeuseId],
+    default_turns: crate::blend::blend_corner::TurnChoice,
+    edge_turns: &[(
+        EdgeId,
+        Option<VertexId>,
+        crate::blend::blend_corner::TurnChoice,
+        u32,
+    )],
+) -> crate::blend::blend_corner::TurnChoice {
+    use crate::blend::blend_corner::TurnChoice;
+    if edge_turns.is_empty() {
+        return default_turns;
+    }
+    let rank = |c: TurnChoice| -> u8 {
+        match c {
+            TurnChoice::Mitre => 0,
+            TurnChoice::Auto => 1,
+            TurnChoice::Swept => 2,
+        }
+    };
+    let mut best: Option<(u32, u8, TurnChoice)> = None;
+    for &eu in edgeuses {
+        let Some(edge) = target.edgeuse(eu).ok().and_then(|u| u.edge) else {
+            continue;
+        };
+        for &(_, _, choice, order) in edge_turns
+            .iter()
+            .filter(|&&(e, v, _, _)| e == edge && v.is_none_or(|v| v == vertex))
+        {
+            let key = (order, rank(choice));
+            if best.is_none_or(|(bo, br, _)| key > (bo, br)) {
+                best = Some((order, rank(choice), choice));
+            }
+        }
+    }
+    best.map_or(default_turns, |(_, _, choice)| choice)
 }
 
 #[cfg(test)]
