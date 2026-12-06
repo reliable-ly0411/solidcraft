@@ -1995,9 +1995,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             section,
             evaluated: None,
         });
-        if s.undo.len() > crate::MAX_UNDO {
-            s.undo.remove(0);
-        }
+        s.trim_undo_history();
     }
     // Redo of a step undone while editing must not reopen a finished temporary rollback.
     for snap in &mut s.redo {
@@ -4906,11 +4904,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     }
     let ty = str_(p, "type").unwrap_or("auto").to_ascii_lowercase();
     let ty = match (ty.as_str(), str_(p, "orientation").map(str::to_ascii_lowercase).as_deref()) {
+        ("distance" | "auto", Some("aligned")) => "distance".to_string(),
         ("distance" | "auto", Some("horizontal")) => "horizontal".to_string(),
         ("distance" | "auto", Some("vertical")) => "vertical".to_string(),
+        ("aligned" | "offset", _) => "distance".to_string(),
         ("distance_x", _) => "horizontal".to_string(),
         ("distance_y", _) => "vertical".to_string(),
-        ("offset", _) => "distance".to_string(),
         _ => ty,
     };
     // The model's optional-value compatibility stays untouched. A sheet value,

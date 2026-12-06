@@ -184,6 +184,10 @@ pub enum Target {
         sketch: u64,
         group: String,
     },
+    /// A note's callout in the view (#1631).
+    Note {
+        id: u64,
+    },
 }
 
 /// A command entry: label, icon, shortcut and enablement come from the registry.
@@ -314,6 +318,8 @@ pub struct MenuState {
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
     /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
+    /// The exact point of the model under the right-click: Add Note Here anchors a note there.
+    pub(crate) note_at: Option<[f64; 3]>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
     opened: Option<(Pos2, crate::tool_modifiers::Held)>,
@@ -698,6 +704,12 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
         Target::Viewport => viewport_items(app),
+        Target::Note { id } => vec![
+            act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
+            act("ui.hideNote", "Hide", "eye").with(json!({ "note": id })),
+            Item::sep(),
+            act("ui.deleteNote", "Delete", "delete").key("Del").with(json!({ "note": id })),
+        ],
         Target::Body { name } if crate::render_workspace::active(app) => vec![
             cmd(app, "select.set", "Select").with(json!({"items":[Sel::Body {name:name.clone()}]})),
             cmd(app, "select.same_look", "Select Same Look").with(json!({"body":name})),
@@ -1204,6 +1216,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     // Everything under the cursor, for what lies beneath something else.
     if app.menu.over_geometry {
         v.push(act("ui.selectOther", "Select Other…", "select").key("Hold click"));
+        // A note anchored at the exact point under the right-click (#1631).
+        if let Some(at) = app.menu.note_at.filter(|_| app.session.active_sketch.is_none()) {
+            v.push(act("ui.addNoteHere", "Add Note Here", "drawing_note").with(json!({ "anchor": at })));
+        }
         v.push(Item::sep());
     }
     // A section's cut face: edit its plane, or turn it off (the whole section when it has only
@@ -1519,6 +1535,19 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         && let Some(at) = v.iter().position(|i| i.id == "ui.rename")
     {
         v.insert(at + 1, act("ui.rename", "Rename Selected Bodies", "rename").key("F2").with(json!({ "bodies": list })));
+    }
+    // Under Edge Lines, a mesh body's triangle edges: each side of its triangles as a faint line,
+    // to inspect how it is triangulated.
+    if let [b] = bodies
+        && crate::open_meshing::session_world(&app.session).body(b).is_some_and(|m| m.body.is_mesh())
+        && let Some(at) = v.iter().position(|i| i.id == "body.edge_lines")
+    {
+        let shown = app.session.doc.triangle_edge_bodies.contains(b);
+        v.insert(
+            at + 1,
+            cmd(app, "body.triangle_edges", if shown { "Hide Triangle Edges" } else { "Show Triangle Edges" })
+                .with(json!({ "body": b, "show": !shown })),
+        );
     }
     // Beside Remove, which adds a step hiding the bodies: this takes them out of their Frame Member.
     if let Some(item) = remove_tube_item(app, bodies)
@@ -2778,6 +2807,27 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         "ui.appBarEdit" => crate::app_bar_custom::run(app, &p),
+        "ui.addNoteHere" => {
+            let at = p.get("anchor").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>());
+            if let Some([x, y, z]) = at.as_deref() {
+                crate::model_notes::start_at(app, [*x, *y, *z]);
+            }
+        }
+        "ui.editNote" => {
+            if let Some(note) = id_of(&p, "note") {
+                crate::model_notes::edit(app, note);
+            }
+        }
+        "ui.hideNote" => {
+            if let Some(note) = id_of(&p, "note") {
+                crate::model_notes::hide(app, note);
+            }
+        }
+        "ui.deleteNote" => {
+            if let Some(note) = id_of(&p, "note") {
+                crate::model_notes::delete(app, note);
+            }
+        }
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
         "ui.repeat" => {
             app.repeat_last();
@@ -3661,10 +3711,24 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     if crate::viewport::view_gizmo_at(app, at) {
         return open_for(app, at, Target::ViewGizmo);
     }
+    // A note's callout lies over the model: the menu is the note's, and the note is selected.
+    if app.session.active_sketch.is_none()
+        && let Some(id) = crate::model_notes::callout_at(app, at)
+    {
+        crate::model_notes::select(app, Some(id));
+        return open_for(app, at, Target::Note { id });
+    }
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     let before = app.session.selection.clone();
     app.menu.over_geometry = app.viewport.hover.is_some();
+    app.menu.note_at =
+        match &app.viewport.hover {
+            Some(
+                crate::viewport::Hit::Face { point, .. } | crate::viewport::Hit::Edge { point, .. } | crate::viewport::Hit::Vertex { point, .. },
+            ) if app.session.active_sketch.is_none() && point.is_finite() => Some([point.x, point.y, point.z]),
+            _ => None,
+        };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
     let (hit, under) = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
@@ -3741,6 +3805,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.opened = Some((at, held));
     app.menu.picked = None;
     app.menu.over_geometry = false;
+    app.menu.note_at = None;
     app.menu.section_plane = None;
     app.menu.face = None;
     app.menu.profile_sketch = None;
@@ -3916,6 +3981,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
         }
         Target::SketchLink { sketch, link } => doc.sketch(*sketch).is_ok_and(|sk| sk.link(link).is_some()),
+        Target::Note { id } => doc.notes.iter().any(|n| n.id == *id),
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.
         Target::Plane { id } => doc.feature(*id).is_some_and(|f| f.kind.is_construction()),
@@ -5747,6 +5813,34 @@ mod tests {
         let other =
             items(&h.app, &Target::Body { name: "BoxC".into() }).into_iter().find(|i| i.label == "Isolate").expect("other body menu offers Isolate");
         assert_eq!(other.params, Some(json!({ "bodies": ["BoxC"] })));
+    }
+
+    /// A mesh body's menu turns its triangle edges on and off (`body.triangle_edges`); a solid's
+    /// menu has no such row, as a solid has no triangles of its own.
+    #[test]
+    fn a_mesh_body_menu_shows_and_hides_its_triangle_edges() {
+        let mut h = crate::preselect_tests::mesh_conversion_harness();
+        h.app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [40, 0, 5], "body_name": "Block", "operation": "new"}))
+            .unwrap();
+        let item = |h: &Harness| items(&h.app, &Target::Body { name: "Mesh".into() }).into_iter().find(|i| i.id == "body.triangle_edges");
+        let ids: Vec<String> = items(&h.app, &Target::Body { name: "Mesh".into() }).into_iter().map(|i| i.id).collect();
+        let edge_lines = ids.iter().position(|id| id == "body.edge_lines").expect("Edge Lines");
+        assert_eq!(ids.get(edge_lines + 1).map(String::as_str), Some("body.triangle_edges"), "right under Edge Lines");
+        let show = item(&h).expect("a mesh body's menu offers its triangle edges");
+        assert_eq!(show.label, "Show Triangle Edges");
+        assert_eq!(show.params, Some(json!({ "body": "Mesh", "show": true })));
+        run_item(&mut h.app, &show, Pos2::ZERO);
+        assert!(h.app.session.doc.triangle_edge_bodies.contains("Mesh"));
+        let hide = item(&h).expect("still offered once shown");
+        assert_eq!(hide.label, "Hide Triangle Edges");
+        assert_eq!(hide.params, Some(json!({ "body": "Mesh", "show": false })));
+        run_item(&mut h.app, &hide, Pos2::ZERO);
+        assert!(h.app.session.doc.triangle_edge_bodies.is_empty());
+        assert!(
+            items(&h.app, &Target::Body { name: "Block".into() }).iter().all(|i| i.id != "body.triangle_edges"),
+            "a solid's menu has no triangle edges"
+        );
     }
 
     #[test]
