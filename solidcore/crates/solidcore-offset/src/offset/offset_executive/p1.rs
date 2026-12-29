@@ -334,6 +334,9 @@ pub struct OffsetExecutive {
     /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
     /// a torus, or another revolved arc, as that ([`Self::read_tori`]).
     reads_tori: bool,
+    /// Not upstream (#36371): in a local operation, the edges where a wall may not be built to the
+    /// meeting found on its net ([`super::reach::walls_not_followed`]).
+    not_followed: BTreeSet<EdgeId>,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -363,13 +366,15 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
-    /// Not upstream (solidcraft#33240): the original vertices at the floor end of a foot corner's
-    /// patch that is taken out, each with the point of the offset where its mitre meets the
-    /// floor's (`foot_corner`), which only touches the mated faces there.
+    /// Not upstream (solidcraft#33240): the original vertices of a foot corner's patch that is
+    /// taken out, each with the point of the offset where its mitre ends (`foot_corner`): on the
+    /// floor's offset, or where the walls' offsets meet. Those only touch the mated faces there.
     pub(super) known_ends: BTreeMap<VertexId, crate::math::Point3>,
     /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
     /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
     pub(super) closed_ends: BTreeSet<EdgeId>,
+    /// Not upstream (solidcraft#33240): where those mitres end on the floor's offset.
+    pub(super) mitre_feet: Vec<crate::math::Point3>,
     /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
     /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
     /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
@@ -649,6 +654,7 @@ impl OffsetExecutive {
             moved_faces: Vec::new(),
             carries_round: super::reach::Rounds::default(),
             reads_tori: false,
+            not_followed: BTreeSet::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
@@ -659,6 +665,7 @@ impl OffsetExecutive {
             eliminated_strips: BTreeMap::new(),
             known_ends: BTreeMap::new(),
             closed_ends: BTreeSet::new(),
+            mitre_feet: Vec::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
@@ -845,18 +852,28 @@ impl OffsetExecutive {
         self.local_surfaces = surfaces;
         self.moved_faces = moved.to_vec();
         self.carries_round = super::reach::Rounds::default();
+        self.not_followed.clear();
         self.edge_bounds.clear();
     }
 
     /// Not upstream (#36429): reads off `original`, the body before the operation, whether the
     /// tori that stay beside the faces [`Self::set_local_surfaces`] moves carry on round their
-    /// tubes ([`super::reach::carries_round`]).
+    /// tubes ([`super::reach::carries_round`]), and at which edges a wall may not be built to the
+    /// meeting found on its net ([`super::reach::walls_not_followed`]).
     ///
     /// # Errors
     ///
-    /// Those of [`super::reach::carries_round`].
+    /// Those of [`super::reach::carries_round`] and [`super::reach::walls_not_followed`].
     pub fn find_carries_round(&mut self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
+        let surfaces: Vec<(FaceId, &Surface)> = self
+            .local_faces
+            .iter()
+            .copied()
+            .zip(&self.local_surfaces)
+            .collect();
+        self.not_followed =
+            super::reach::walls_not_followed(kernel, original, &self.moved_faces, &surfaces)?;
         Ok(())
     }
 
@@ -1382,6 +1399,7 @@ impl OffsetExecutive {
                 &mut self.edge_bounds,
                 &self.carries_round,
                 self.reads_tori,
+                &self.not_followed,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses
@@ -2190,6 +2208,34 @@ impl OffsetExecutive {
         forget_firsts(&mut self.blend_to_faces, gone)
     }
 
+    /// Not upstream (solidcraft#33240): whether an end of `edge` of `result` is one of
+    /// [`Self::mitre_feet`], where the mitre across a foot corner's patch ends on the floor's
+    /// inset. The mitre stands in for the patch's tube, which the caller puts back, so it is no
+    /// excess though it runs nearer the input than the wall: for uprights rounded by 3, a foot by
+    /// 2 and a wall of 3.5 its middle is `(s, s, 5.5 sin 45)` from the centre of the patch's
+    /// torus, `s = 5 - 5.5 cos 45 = 1.111`, so `5 - 1.571 = 3.429` across from the torus's
+    /// centre circle and 3.889 down: `5.185 - 2 = 3.185` from the patch, below 0.95 of 3.5. The
+    /// caller measures the wall of what it gives. `false` for every edge of an offset without
+    /// such a corner, which has no such mitres.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn ends_at_a_mitre_foot(&self, original: &Brep, result: &Brep, edge: EdgeId) -> Result<bool> {
+        if self.mitre_feet.is_empty() {
+            return Ok(false);
+        }
+        let tol = 10.0 * result.tolerance().max(original.tolerance());
+        let (start, end) = edge::start_end_vertices(result, edge)?;
+        for v in [start, end].into_iter().flatten() {
+            let at = vertex::point(result, v)?;
+            if self.mitre_feet.iter().any(|p| p.distance(at) <= tol) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn excess_faces(
         &self,
         kernel: &Kernel,
@@ -2204,6 +2250,9 @@ impl OffsetExecutive {
         let mut original_cache = None;
         // SmBrep::GetEdges (unit topology.brep_p1): the m_pEdgeListHead list order
         for id in crate::topology::brep::p1::edges(result, None)? {
+            if self.ends_at_a_mitre_foot(original, result, id)? {
+                continue;
+            }
             let primary = present(eu::primary_edgeuse(result, id)?, EDGE_NO_EDGEUSE)?;
             // NormalizedEvaluate(0.5, FALSE, sPnt): 3d. Upstream ignores the evaluation
             // status and keeps the initialized point; it is passed on here (WR-658).
