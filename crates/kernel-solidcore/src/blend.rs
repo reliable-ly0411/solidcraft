@@ -5005,10 +5005,11 @@ pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<
 
 /// The picked `edges` (as [`closing_groups`] takes them) in groups to blend one after another
 /// where two of them run on into each other past a step (a plate's edge into the edge of a
-/// leaning wall that stands on it, the wall's front between their other faces): solidcore says
-/// which goes first ([`solidcore_ops::run_on_turns_ordered`]). `None` where no two do, where no
-/// order keeps to every such vertex, or where the kernel will not say: the caller keeps its
-/// refusal. A cancel or a spent budget stops the work.
+/// leaning wall that stands on it, the wall's front between their other faces), or as a concave
+/// edge into a convex one that shares no face with it: solidcore says which goes first
+/// ([`solidcore_ops::run_on_turns_ordered`]). `None` where no two do, where no order keeps to
+/// every such vertex, or where the kernel will not say: the caller keeps its refusal. A cancel or
+/// a spent budget stops the work.
 pub(crate) fn run_on_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<Vec<usize>>>> {
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (ops, order) = &*form;
@@ -5109,7 +5110,7 @@ fn groups_of_runs(
 /// the direction into its second face, square to it, points against its first face's outward
 /// normal. A face lies to the left of its loop seen from its surface's natural normal. None for an
 /// edge without exactly two uses, or where a normal cannot be found.
-fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
+pub(crate) fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
     let accept = normal_reach(rec);
     let edge = rec.rec.edges.get(e)?;
     let [ua, ub] = edge.uses.as_slice() else { return None };
@@ -9606,6 +9607,59 @@ mod tests {
         assert_eq!(run_on_groups(&body, &edges).unwrap(), None);
     }
 
+    /// A 20 mm cube notched along two edges in one line at y = 5, z = 15 (#12254): up to the plane
+    /// x = 15 + lean (y - 5) only the quarter y < 5, z > 15 is cut away, past it only the quarter
+    /// y > 5, z < 15 is left. The line is a concave edge before the plane and a convex one past it,
+    /// and the two share no face. Refused together, each blend ends on the plane as it does alone.
+    ///
+    /// A blend of section S fills S over 15 and takes S off over 5. Where the plane leans, what the
+    /// one gains in length at a distance from the line the other gains at the same distance across
+    /// it, so the two together add 10 S at every lean. S is r^2 (1 - pi/4) of a round and d^2 / 2 of
+    /// a chamfer.
+    #[test]
+    fn a_concave_edge_that_runs_on_as_a_convex_one_is_blended_with_it() {
+        let round = 1.0 - std::f64::consts::PI / 4.0;
+        let (concave, convex) = (Vec3::new(7.5, 5.0, 15.0), Vec3::new(17.5, 5.0, 15.0));
+        for lean in [0.0, 0.25, -0.4] {
+            // the part of the quarter over y0..y1, z0..z1 before the plane, or past it
+            let quarter = |y: [f64; 2], z: [f64; 2], past: bool| {
+                let at = |y: f64| 15.0 + lean * (y - 5.0);
+                let far = if past { 20.0 } else { 0.0 };
+                let mut outline = vec![Vec2::new(far, y[0]), Vec2::new(at(y[0]), y[0]), Vec2::new(at(y[1]), y[1]), Vec2::new(far, y[1])];
+                if past {
+                    outline.reverse();
+                }
+                crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], z[0], z[1]).unwrap().pop().unwrap()
+            };
+            let mut body = quarter([5.0, 8.0], [0.0, 15.0], true);
+            for part in [quarter([5.0, 8.0], [0.0, 20.0], false), quarter([2.0, 5.0], [0.0, 15.0], false)] {
+                body = crate::boolean(&body, &part, crate::BoolOp::Union).unwrap().unwrap();
+            }
+            let volume = |b: &Body| crate::measure(b).unwrap().volume;
+            let whole = volume(&body);
+            for (picks, turns) in [([concave, convex], [vec![0], vec![1]]), ([convex, concave], [vec![1], vec![0]])] {
+                let (edges, _) = crate::blend_smlib::picked_edges(&body, &picks).unwrap();
+                assert_eq!(run_on_groups(&body, &edges).unwrap(), Some(turns.to_vec()), "lean {lean}");
+                for size in [0.01, 1.0, 1.9] {
+                    for (what, built, section) in [("round", fillet(&body, &picks, size), round), ("chamfer", chamfer(&body, &picks, size), 0.5)] {
+                        let out = built.unwrap_or_else(|e| panic!("lean {lean}, {what} {size}: {e}"));
+                        assert!(out.validity().is_empty(), "lean {lean}, {what} {size}: {:?}", out.validity());
+                        let want = whole + 10.0 * size * size * section;
+                        assert!((volume(&out) - want).abs() < 1e-6, "lean {lean}, {what} {size}: {}, not {want}", volume(&out));
+                    }
+                }
+            }
+            // the convex edge's corner at its far end stays one blend with it, in the later turn
+            let upright = Vec3::new(20.0, 5.0, 7.5);
+            let picks = [upright, concave, convex];
+            let (edges, _) = crate::blend_smlib::picked_edges(&body, &picks).unwrap();
+            assert_eq!(run_on_groups(&body, &edges).unwrap(), Some(vec![vec![1], vec![0, 2]]), "lean {lean}");
+            let alone = |picks: &[Vec3]| volume(&fillet(&body, picks, 1.0).unwrap()) - whole;
+            let together = volume(&fillet(&body, &picks, 1.0).unwrap()) - whole;
+            assert!((together - alone(&[concave]) - alone(&[upright, convex])).abs() < 1e-6, "lean {lean}: {together}");
+        }
+    }
+
     #[test]
     fn a_tangent_chain_keeps_its_edges_and_their_order() {
         let (prism, pick) = polygon_prism(240);
@@ -9777,6 +9831,30 @@ mod tests {
         let volume = out.mesh(&crate::MeshTolerance::chord(0.0001)).unwrap().measure().volume;
         let expected = 8000.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * 20.0;
         assert!((volume - expected).abs() < 0.02, "{volume} vs {expected}");
+    }
+
+    /// A ball of radius 25 with a slot 10 wide cut into it, its rim rounded by 0.1 round one end of
+    /// the slot's corner (#13930): the end wall's edge first, or the side wall's, whose arc is in
+    /// two pieces, first. The second was refused, the crossing of the two rounds not found when
+    /// it was looked for from the side wall's. Both take off what the circular round does, to a
+    /// hundredth of it: the section's thumbweight is equal area.
+    #[test]
+    fn g2_fillet_of_a_ball_s_slot_builds_whichever_edge_is_picked_first() {
+        let (x, low, high) = (-5.193511136419147, -5.477161348430457, 4.522838651569543);
+        let ball = crate::sphere(Vec3::ZERO, 25.0).unwrap();
+        let slot = crate::build::box_solid(Vec3::new(x, low, -25.34584819749966), Vec3::new(x + 40.0, high, 34.65415180250034)).unwrap();
+        let body = crate::boolean(&ball, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let end = Vec3::new(x, -0.4873472591947815, -24.448104974189718);
+        let side = [-18.983055466645034, 18.983055466645027].map(|z| Vec3::new(15.29085985821563, low, z));
+        let volume = |b: &Body| crate::measure(b).unwrap().volume;
+        let round = volume(&body) - volume(&fillet(&body, &[end, side[0], side[1]], 0.1).unwrap());
+        for picks in [[end, side[0], side[1]], [side[0], end, side[1]]] {
+            let out = fillet_g2(&body, &picks, 0.1).unwrap();
+            assert!(out.validity().is_empty(), "{:?}", out.validity());
+            assert_eq!(out.face_count(), body.face_count() + 3);
+            let off = volume(&body) - volume(&out);
+            assert!((off - round).abs() < 0.01 * round, "{off} vs {round}");
+        }
     }
 
     #[test]

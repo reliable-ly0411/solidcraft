@@ -1086,6 +1086,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             no_attachments(f) && own_sketch(doc, components, sketch.0, f.component)
         }
         FeatureKind::SheetFlange {
+            balance_returns: _,
             edges: _,
             height: _,
             angle: _,
@@ -1380,6 +1381,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceInsertKnot { .. }
+        | FeatureKind::SurfaceRemoveKnots { .. }
         | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
@@ -1640,6 +1643,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         continuous_pipe_seat,
         plate_face_history,
         network_face_history,
+        edges_along,
         geometry_face_names,
         sheet_walls,
         closed_surface_models,
@@ -1697,6 +1701,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history
+        && *edges_along == b.edges_along
         && *geometry_face_names == b.geometry_face_names
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models

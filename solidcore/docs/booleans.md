@@ -981,6 +981,15 @@ where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
 
+Where the piece of a curve that closes an intersection loop runs through a vertex of each operand,
+as a circle does past a pocket's corner where the seam of the circle's cone ends, no one edge of
+either operand closes the loop. The two vertices are then one point when they lie within their
+intersection tolerance of each other, and the two short edges beside them on the one operand lie
+along those on the other, proved over their whole lengths (`relate_across_a_corner`). A loop's end
+within reach of the joined vertex is no vertex of its own, and such a cut is still refused
+(`solidcore-ops` `boolean.rs`,
+`a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_the_end_of_its_seam`).
+
 On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
 takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
 cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,
@@ -1380,6 +1389,16 @@ one of the two points and the face's loop through it jumped a whole period. A ba
 ball crossed a circular edge of the body by 2e-10, 5e-5 either side of its seam, failed so (its
 face's loop had a gap); by 1e-10, relating the operands' entities failed; at the touch and by 1e-9
 it built (`a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch`).
+
+A merge can leave a face's own seam edge beside the seam. Two operands' walls of one radius whose
+axes part by up to about 1e-6 are one cylinder to the kernel, and the join makes one face of them on
+one operand's surface. Their two seam edges are joined into one line through both far ends, so it
+runs at a slant from one seam to the other, and the seam test refuses the face ("Face Near missing
+Seam") wherever the axes part across the seam. After the merge such an edge is put on the surface's
+seam (`seam_edge_beside_seam`, `move_seams_of`, `heal/periodic_seams.rs`). It moves within its own
+tolerance, proved over the whole edge (`Curve::proved_together`), and no vertex and no tolerance changes. A sketch makes such a pair when a hole's centre
+is taken from an arc's computed centre: a ring joined under a rod's end failed at most angles of the
+rod (`stacked_bores_a_hair_apart_join_into_one`).
 
 The region depends on what fixes the curve. An edge's curve is given: it is known to its
 tolerance. An intersection curve of two surfaces is known across itself only to

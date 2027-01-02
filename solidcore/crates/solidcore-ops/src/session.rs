@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
-    Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    Dip, FarPlanes, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings,
+    NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -82,9 +82,9 @@ pub use solidcore::kernel::SharedMemos;
 
 static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 
-/// Names the memos this session's kernels share ([`fresh`] gives them to every kernel the
-/// pool makes). The application calls it once, beside [`set_fixes`], with the memos its
-/// own kernel pool shares.
+/// Names the memos this session's kernels share ([`call_memos`] gives them to every kernel a
+/// call runs on, one an earlier call left idle among them). The application calls it once,
+/// beside [`set_fixes`], with the memos its own kernel pool shares.
 pub fn set_shared_memos(m: SharedMemos) {
     *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
 }
@@ -401,14 +401,15 @@ pub(crate) fn later_try() -> bool {
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
-/// points near poles and where two branches meet as before, putting back the thread's own after it,
-/// also when `f` panics.
+/// points near poles and where two branches meet, and parallel planes of far faces, as before,
+/// putting back the thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
         .with_kept_short(own.kept_short().clone())
-        .with_meetings(own.meetings().clone());
+        .with_meetings(own.meetings().clone())
+        .with_far_planes(own.far_planes());
     with_readings(readings, f)
 }
 
@@ -1103,6 +1104,54 @@ pub fn settling_turned_balls<T>(
     first
 }
 
+/// `attempt`, an operation whose booleans may be refused at a finer tolerance than the bodies' own.
+/// Two parallel planes a hair apart whose faces are far from each other are no thin piece, yet
+/// the booleans count them when they choose their tolerance. Most bodies combine there and some
+/// only at their own tolerance, so where such planes were met and the first answer does not stand
+/// (`stands`), the operation runs once more with them left out
+/// ([`solidcore::kernel::FarPlanes`]). The second answer is returned only where it stands, and
+/// else the first, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` is asked of an answer only where such planes were met. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_far_planes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.far_planes().left_out() {
+        return attempt();
+    }
+    let (first, met) = noting_far_planes(&mut attempt);
+    if !met || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let leaving_out = own.with_far_planes(&FarPlanes::leaving_out());
+    let second = with_readings(leaving_out, &mut attempt);
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// Runs `attempt` with this thread's readings, and whether its booleans met parallel planes of
+/// faces far from each other ([`settling_far_planes`]).
+pub fn noting_far_planes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let watched = if own.far_planes().left_out() {
+        FarPlanes::leaving_out()
+    } else {
+        FarPlanes::default()
+    };
+    let answer = with_readings(own.clone().with_far_planes(&watched), attempt);
+    if watched.any_met() {
+        // (an attempt this one is part of met them too)
+        own.far_planes().note_met();
+    }
+    (answer, watched.any_met())
+}
+
 /// Runs `f`, a second try at a boolean that was refused, with the booleans of this thread's calls
 /// at a finer tolerance where a cylinder lies along a flat face, sunk into it by a hair
 /// ([`Kernel::set_sunk_cylinders_apart`], tangency-labs/solidcraft#21194). Such a boolean usually
@@ -1628,8 +1677,10 @@ where
         with_own_memos(own_memos.clone(), || {
             with_thread_fixes(Some(fixes), || {
                 certifying(certify, || {
-                    let meetings = contacts.meetings().clone();
-                    with_readings(ContactReadings::default().with_meetings(meetings), || {
+                    let as_here = ContactReadings::default()
+                        .with_meetings(contacts.meetings().clone())
+                        .with_far_planes(contacts.far_planes());
+                    with_readings(as_here, || {
                         reading_contacts(contacts.clone(), || {
                             holding_grazes(grazes.clone(), || {
                                 crate::fuel::within(fuel, || match &token {
@@ -1662,24 +1713,25 @@ where
         .collect()
 }
 
-/// The memos the calls this thread makes share, when the application named none
-/// ([`set_shared_memos`]): every kernel a call or its workers run on shares them for the call
-/// ([`run_with`], [`run_parallel`]), so what one of this thread's calls worked out serves its
-/// next ones, whichever pooled kernel each ran on, and other threads' calls add nothing to them.
-/// `None` when the application named memos: those are every kernel's already ([`fresh`]).
-fn thread_memos() -> Option<SharedMemos> {
+/// The memos a call this thread makes shares: every kernel the call or its workers run on shares
+/// them for the call ([`run_with`], [`run_parallel`]). They are the application's when it named
+/// some ([`set_shared_memos`]), also on a kernel that waited idle from before it named them: such
+/// a kernel kept its own for good, and proved again what every other kernel had proved
+/// (tangency-labs/solidcraft#41979). When it named none they are this thread's own, so what one
+/// of its calls worked out serves its next ones, whichever pooled kernel each ran on, and other
+/// threads' calls add nothing to them.
+fn call_memos() -> SharedMemos {
     let named = SHARED_MEMOS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .is_some();
-    if named {
-        return None;
-    }
-    Some(THREAD_MEMOS.with(|m| {
-        m.borrow_mut()
-            .get_or_insert_with(SharedMemos::default)
-            .clone()
-    }))
+        .clone();
+    named.unwrap_or_else(|| {
+        THREAD_MEMOS.with(|m| {
+            m.borrow_mut()
+                .get_or_insert_with(SharedMemos::default)
+                .clone()
+        })
+    })
 }
 
 /// A kernel for a call: the idle one given back last, or a fresh one when none is idle.
@@ -1908,7 +1960,7 @@ where
 struct Empty(Option<(u64, u64)>);
 
 thread_local! {
-    /// The memos this thread's calls share when the application names none ([`thread_memos`]).
+    /// The memos this thread's calls share when the application names none ([`call_memos`]).
     static THREAD_MEMOS: std::cell::RefCell<Option<SharedMemos>> =
         const { std::cell::RefCell::new(None) };
     /// The memos of the work this thread runs on memos of its own ([`with_memos_of_its_own`]).
@@ -2440,9 +2492,7 @@ fn run_work(
         || token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
     let own_memos = memos_of_its_own();
-    if let Some(memos) = own_memos.clone().or_else(thread_memos) {
-        k.share_memos(&memos);
-    }
+    k.share_memos(&own_memos.clone().unwrap_or_else(call_memos));
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();

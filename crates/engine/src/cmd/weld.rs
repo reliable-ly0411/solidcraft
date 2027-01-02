@@ -220,6 +220,7 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let bare = no_number(&settings);
+    let not_fillet = if settings.groove == "flare_v" { FLARE_NOT_FILLET } else { THROUGH_NOT_FILLET };
     let mut made = create_at_steps(s, settings, symbol, whole, replace, &fuse)?;
     let told = made["id"].as_u64().and_then(|id| s.weld_symbol_told(id)).map(|what| symbol_only(&what));
     let unknown = made["id"].as_u64().and_then(|id| s.weld_standard_unknown(id)).map(|name| standard_unknown(&name));
@@ -227,7 +228,7 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
     let standard = made["id"].as_u64().map_or_else(Vec::new, |id| s.weld_standard_told(id));
     let told: Vec<String> = told.into_iter().chain(standard.iter().map(|what| of_standard(what))).collect();
     let told = told.into_iter().chain(bare.then(|| WIDTH_NOT_ON_SYMBOL.to_owned()));
-    for note in (flare && was_fillet).then(|| FLARE_NOT_FILLET.to_owned()).into_iter().chain(told) {
+    for note in (flare && was_fillet).then(|| not_fillet.to_owned()).into_iter().chain(told) {
         match made.get_mut("notes").and_then(Value::as_array_mut) {
             Some(notes) => notes.push(note.into()),
             None => made["notes"] = Value::Array(vec![note.into()]),
@@ -274,7 +275,11 @@ fn standard_unknown(name: &str) -> String {
 /// What the user is told of a fillet made as a flare weld ([`rods_as_flare`]).
 const FLARE_NOT_FILLET: &str = "two round bars side by side: made as a butt weld with a flare-V groove, not a fillet; the bars give its size, so a fillet's legs, throat, end shapes and blended toes do not apply";
 
-/// A weld picked on two round bars side by side as the flare-V it is made as
+/// What the user is told of a fillet picked on the rounded edges of two plates, made as the weld through the gap between them
+/// ([`rods_as_flare`]).
+const THROUGH_NOT_FILLET: &str = "two plates with rounded edges: made as a butt weld through the gap between them, not a fillet; the plates give its size, so a fillet's legs, throat, end shapes and blended toes do not apply";
+
+/// A weld picked on two round bars side by side as the flare-V it is made as, or on two plates' rounded edges as the butt weld between them
 /// ([`solidcraft_doc::weld_build::rods_as_flare`]); whether it was changed.
 fn rods_as_flare(s: &Session, settings: &mut WeldSettings) -> bool {
     let Ok(state) = s.world_state() else { return false };
@@ -2656,7 +2661,9 @@ const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "
 const SHAPE: &[&str] = &["size", "face", "spans"];
 
 /// The lengths in the [`SHAPE`] fields of `set`, and its density, evaluated as weld.create takes them.
-fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Value>) -> Result<()> {
+/// `expressions` keeps those that name a parameter, under the field each sets, so the edited welds
+/// follow it as weld.create's do (#46460).
+fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Value>, expressions: &mut serde_json::Map<String, Value>) -> Result<()> {
     if let Some(size) = set.get_mut("size") {
         let letters: Vec<String> = size.as_object().map(|values| values.keys().cloned().collect()).unwrap_or_default();
         if letters.is_empty() {
@@ -2666,11 +2673,13 @@ fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Val
             let expr = req_expr(cmd, size, &letter)?;
             let value = if letter == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
             size[letter.as_str()] = serde_json::json!(value);
+            keep(expressions, format!("size.{letter}"), &expr);
         }
     }
     if let Some(density) = set.get_mut("density").filter(|v| !v.is_null()) {
         let expr = req_expr(cmd, &serde_json::json!({ "density": density }), "density")?;
         *density = serde_json::json!(s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?);
+        keep(expressions, "density".into(), &expr);
     }
     let Some(spans) = set.get_mut("spans").filter(|v| !v.is_null()) else { return Ok(()) };
     if !spans.is_object() {
@@ -2681,9 +2690,20 @@ fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Val
             let expr = req_expr(cmd, spans, key)?;
             let value = super::sketch::rebuilt_value(&s.doc, &expr, Kind::Length, false).map_err(|e| bad(cmd, e.to_string()))?;
             spans[key] = serde_json::json!(value);
+            keep(expressions, format!("spans.{key}"), &expr);
         }
     }
     Ok(())
+}
+
+/// Whether the expressed field `field` (`size.a`, `density`, `spans.pitch_mm`) is one that `set`, a
+/// weld.edit's fields, gives a value of its own.
+fn set_here(set: &serde_json::Map<String, Value>, field: &str) -> bool {
+    match field.split_once('.') {
+        Some((group @ ("size" | "spans"), key)) => set.get(group).is_some_and(|v| v.is_null() || v.get(key).is_some()),
+        Some(_) => false,
+        None => set.contains_key(field),
+    }
 }
 
 /// Sets the [`SHAPE`] field `key` of a weld's settings `fields` to `value`, or says why this weld has it not.
@@ -2795,7 +2815,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "ids must name 1 to 1000 welds"));
     }
     let mut set = params.set.unwrap_or_default();
-    shape_evaluated(s, CMD, &mut set)?;
+    let mut expressions = serde_json::Map::new();
+    shape_evaluated(s, CMD, &mut set, &mut expressions)?;
     let data = set.keys().filter(|k| !SHAPE.contains(&k.as_str()));
     let unknown = data.chain(params.clear.iter()).find(|k| !EDITABLE.contains(&k.as_str()));
     if let Some(key) = unknown {
@@ -2842,6 +2863,18 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let name = record.name();
         let mut settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         settings.drop_expressions_changed_since(&record.settings);
+        // A field set here takes the expression it was given, or none for a bare number, though
+        // its old expression came to the same value (#46460).
+        settings.expressions.retain(|field, _| !set_here(&set, field));
+        for (field, text) in &expressions {
+            if let Some(text) = text.as_str() {
+                settings.expressions.insert(field.clone(), text.to_owned());
+            }
+        }
+        // (and the unit of one taken out with it)
+        let kept: Vec<String> = settings.expressions.keys().cloned().collect();
+        settings.expression_units.retain(|field, _| kept.contains(field));
+        settings.read_expressions_in(&s.doc.rule_units(), Some(&record.settings));
         settings.as_known().validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         // (a weld saved before a check was added keeps its other settings open to change)
         if record.settings.validate_new().is_ok() {
